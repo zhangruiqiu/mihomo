@@ -77,6 +77,17 @@ var _ C.Tunnel = Tunnel
 var _ P.Tunnel = Tunnel
 var _ proxydialer.Tunnel = Tunnel
 
+func init() {
+	statistic.IsDirectFunc = func(name string) bool {
+		configMux.RLock()
+		defer configMux.RUnlock()
+		if proxy, ok := proxies[name]; ok {
+			return proxy.Type() == C.Direct
+		}
+		return false
+	}
+}
+
 func (t tunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
 	connCtx := icontext.NewConnContext(conn, metadata)
 	handleTCPConn(connCtx)
@@ -358,7 +369,7 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		FindProcess: func() {
 			if attemptProcessLookup {
 				attemptProcessLookup = false
-				if !features.CMFA {
+				if !features.Android {
 					// normal check for process
 					uid, path, err := process.FindProcessName(metadata.NetWork.String(), metadata.SrcIP, int(metadata.SrcPort))
 					if err != nil {
@@ -444,6 +455,12 @@ func handleUDPConn(packet C.PacketAdapter) {
 		return
 	}
 
+	if shouldRejectIPv6UDP(metadata) {
+		log.Debugln("[UDP] reject IPv6 packet to %s while IPv6 is disabled", metadata.DstIP)
+		rejectIPv6UDP(packet)
+		return
+	}
+
 	key := packet.Key()
 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
 		sender := newPacketSender()
@@ -468,6 +485,16 @@ func handleUDPConn(packet C.PacketAdapter) {
 			if err != nil {
 				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
 				return nil, nil, err
+			}
+
+			target := proxy
+			for a := proxy; a != nil; a = a.Unwrap(metadata, false) {
+				target = a
+			}
+			if target.Type() == C.Reject {
+				if rejector, ok := packet.(C.PacketRejector); ok {
+					_ = rejector.Reject()
+				}
 			}
 
 			dialMetadata := metadata.Pure()
