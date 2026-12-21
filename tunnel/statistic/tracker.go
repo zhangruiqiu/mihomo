@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -22,17 +23,95 @@ type Tracker interface {
 	C.Connection
 }
 
+type timeBucket struct {
+	startMs int64
+	bytes   int64
+}
+
+type bucketWindow struct {
+	buckets    []timeBucket
+	interval   int64
+	windowMs   int64
+	mu         sync.Mutex
+	lastSlot   int64
+	cachedRate atomic.Int64
+}
+
 type TrackerInfo struct {
-	UUID          uuid.UUID    `json:"id"`
-	Metadata      *C.Metadata  `json:"metadata"`
-	UploadTotal   atomic.Int64 `json:"upload"`
-	DownloadTotal atomic.Int64 `json:"download"`
-	Start         time.Time    `json:"start"`
-	Chain         C.Chain      `json:"chains"`
-	ProviderChain C.Chain      `json:"providerChains"`
-	Rule          string       `json:"rule"`
-	RulePayload   string       `json:"rulePayload"`
-	IsDirect      bool         `json:"-"`
+	UUID            uuid.UUID    `json:"id"`
+	Metadata        *C.Metadata  `json:"metadata"`
+	UploadTotal     atomic.Int64 `json:"upload"`
+	DownloadTotal   atomic.Int64 `json:"download"`
+	Start           time.Time    `json:"start"`
+	Chain           C.Chain      `json:"chains"`
+	ProviderChain   C.Chain      `json:"providerChains"`
+	Rule            string       `json:"rule"`
+	RulePayload     string       `json:"rulePayload"`
+	IsDirect        bool         `json:"-"`
+	MaxUploadRate   atomic.Int64 `json:"maxUploadRate"`
+	MaxDownloadRate atomic.Int64 `json:"maxDownloadRate"`
+
+	LastUpload   atomic.Int64 `json:"-"`
+	LastDownload atomic.Int64 `json:"-"`
+}
+
+func (t *TrackerInfo) AwaitingReply(now time.Time, d time.Duration) bool {
+	sent := t.LastUpload.Load()
+	if sent == 0 || t.LastDownload.Load() >= sent {
+		return false
+	}
+	return now.UnixNano()-sent >= int64(d)
+}
+
+func (t *TrackerInfo) ReplyPending() bool {
+	sent := t.LastUpload.Load()
+	return sent != 0 && t.LastDownload.Load() < sent
+}
+
+func noteTraffic(stamp *atomic.Int64, n int64) {
+	if n > 0 {
+		stamp.Store(time.Now().UnixNano())
+	}
+}
+
+func (t *TrackerInfo) stampInitialTraffic(uploadTotal, downloadTotal int64) {
+	if uploadTotal > 0 {
+		t.LastUpload.Store(t.Start.UnixNano())
+	}
+	if downloadTotal > 0 {
+		t.LastDownload.Store(t.Start.UnixNano())
+	}
+}
+
+const (
+	megabyteSize   = 1 << 20
+	megabyteRunGap = time.Second
+)
+
+type megabyteTimer struct {
+	done  atomic.Bool
+	mu    sync.Mutex
+	start int64
+	last  int64
+	bytes int64
+}
+
+func (t *megabyteTimer) note(n, now int64) (time.Duration, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.done.Load() {
+		return 0, false
+	}
+	if t.bytes == 0 || now-t.last >= int64(megabyteRunGap) {
+		t.start, t.bytes = now, 0
+	}
+	t.last = now
+	t.bytes += n
+	if t.bytes < megabyteSize {
+		return 0, false
+	}
+	t.done.Store(true)
+	return max(time.Duration(now-t.start), time.Millisecond), true
 }
 
 type tcpTracker struct {
@@ -42,6 +121,23 @@ type tcpTracker struct {
 
 	pushToManager bool        `json:"-"`
 	closed        atomic.Bool `json:"-"`
+
+	uploadBucketWindow   *bucketWindow
+	downloadBucketWindow *bucketWindow
+	megabyte             megabyteTimer
+}
+
+func (tt *tcpTracker) noteMegabyte(download int64) {
+	if download <= 0 || tt.megabyte.done.Load() {
+		return
+	}
+	hook := tt.manager.megabyteHook.Load()
+	if hook == nil {
+		return
+	}
+	if took, ok := tt.megabyte.note(download, tt.LastDownload.Load()); ok {
+		(*hook)(tt, took)
+	}
 }
 
 func (tt *tcpTracker) ID() string {
@@ -59,6 +155,9 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
 		tt.manager.PushDownloaded(tt.IsDirect, download)
 	}
 	tt.DownloadTotal.Add(download)
+	noteTraffic(&tt.LastDownload, download)
+	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+	tt.noteMegabyte(download)
 	return n, err
 }
 
@@ -69,6 +168,9 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 		tt.manager.PushDownloaded(tt.IsDirect, download)
 	}
 	tt.DownloadTotal.Add(download)
+	noteTraffic(&tt.LastDownload, download)
+	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+	tt.noteMegabyte(download)
 	return
 }
 
@@ -78,6 +180,9 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
 			tt.manager.PushDownloaded(tt.IsDirect, download)
 		}
 		tt.DownloadTotal.Add(download)
+		noteTraffic(&tt.LastDownload, download)
+		tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+		tt.noteMegabyte(download)
 	}}
 }
 
@@ -88,6 +193,8 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
 		tt.manager.PushUploaded(tt.IsDirect, upload)
 	}
 	tt.UploadTotal.Add(upload)
+	tt.manager.noteUpload(&tt.LastUpload, upload)
+	tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
 	return n, err
 }
 
@@ -98,6 +205,8 @@ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
 		tt.manager.PushUploaded(tt.IsDirect, upload)
 	}
 	tt.UploadTotal.Add(upload)
+	tt.manager.noteUpload(&tt.LastUpload, upload)
+	tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
 	return
 }
 
@@ -107,6 +216,8 @@ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
 			tt.manager.PushUploaded(tt.IsDirect, upload)
 		}
 		tt.UploadTotal.Add(upload)
+		tt.manager.noteUpload(&tt.LastUpload, upload)
+		tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
 	}}
 }
 
@@ -124,6 +235,9 @@ func (tt *tcpTracker) Upstream() any {
 func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *tcpTracker {
 	metadata.RemoteDst = conn.RemoteDestination()
 
+	trackerUUID := utils.NewUUIDV4()
+	metadata.UUID = trackerUUID.String()
+
 	chains := conn.Chains()
 	lastChain := chains.Last()
 	isDirect := strings.ToUpper(lastChain) == "DIRECT" || (IsDirectFunc != nil && IsDirectFunc(lastChain))
@@ -132,7 +246,7 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 		Conn:    conn,
 		manager: manager,
 		TrackerInfo: &TrackerInfo{
-			UUID:          utils.NewUUIDV4(),
+			UUID:          trackerUUID,
 			Start:         time.Now(),
 			Metadata:      metadata,
 			Chain:         chains,
@@ -142,7 +256,14 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 			DownloadTotal: atomic.NewInt64(downloadTotal),
 			IsDirect:      isDirect,
 		},
-		pushToManager: pushToManager,
+		pushToManager:        pushToManager,
+		uploadBucketWindow:   newBucketWindow(10, 100),
+		downloadBucketWindow: newBucketWindow(10, 100),
+	}
+
+	tt.stampInitialTraffic(uploadTotal, downloadTotal)
+	if metadata.WildcardTarget == "" {
+		tt.megabyte.done.Store(true)
 	}
 
 	if pushToManager {
@@ -170,6 +291,9 @@ type udpTracker struct {
 
 	pushToManager bool        `json:"-"`
 	closed        atomic.Bool `json:"-"`
+
+	uploadBucketWindow   *bucketWindow
+	downloadBucketWindow *bucketWindow
 }
 
 func (ut *udpTracker) ID() string {
@@ -187,6 +311,8 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
 		ut.manager.PushDownloaded(ut.IsDirect, download)
 	}
 	ut.DownloadTotal.Add(download)
+	noteTraffic(&ut.LastDownload, download)
+	ut.TrackerInfo.MaxDownloadRate.Store(ut.downloadBucketWindow.updateMaxRate(download))
 	return n, addr, err
 }
 
@@ -197,6 +323,8 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 		ut.manager.PushDownloaded(ut.IsDirect, download)
 	}
 	ut.DownloadTotal.Add(download)
+	noteTraffic(&ut.LastDownload, download)
+	ut.TrackerInfo.MaxDownloadRate.Store(ut.downloadBucketWindow.updateMaxRate(download))
 	return
 }
 
@@ -207,6 +335,8 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 		ut.manager.PushUploaded(ut.IsDirect, upload)
 	}
 	ut.UploadTotal.Add(upload)
+	ut.manager.noteUpload(&ut.LastUpload, upload)
+	ut.TrackerInfo.MaxUploadRate.Store(ut.uploadBucketWindow.updateMaxRate(upload))
 	return n, err
 }
 
@@ -224,6 +354,9 @@ func (ut *udpTracker) Upstream() any {
 func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *udpTracker {
 	metadata.RemoteDst = conn.RemoteDestination()
 
+	trackerUUID := utils.NewUUIDV4()
+	metadata.UUID = trackerUUID.String()
+
 	chains := conn.Chains()
 	lastChain := chains.Last()
 	isDirect := strings.ToUpper(lastChain) == "DIRECT" || (IsDirectFunc != nil && IsDirectFunc(lastChain))
@@ -232,7 +365,7 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 		PacketConn: conn,
 		manager:    manager,
 		TrackerInfo: &TrackerInfo{
-			UUID:          utils.NewUUIDV4(),
+			UUID:          trackerUUID,
 			Start:         time.Now(),
 			Metadata:      metadata,
 			Chain:         chains,
@@ -242,8 +375,12 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 			DownloadTotal: atomic.NewInt64(downloadTotal),
 			IsDirect:      isDirect,
 		},
-		pushToManager: pushToManager,
+		pushToManager:        pushToManager,
+		uploadBucketWindow:   newBucketWindow(10, 100),
+		downloadBucketWindow: newBucketWindow(10, 100),
 	}
+
+	ut.stampInitialTraffic(uploadTotal, downloadTotal)
 
 	if pushToManager {
 		if uploadTotal > 0 {
@@ -261,4 +398,51 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 
 	manager.Join(ut)
 	return ut
+}
+
+func newBucketWindow(bucketCount int, intervalMs int64) *bucketWindow {
+	return &bucketWindow{
+		buckets:  make([]timeBucket, bucketCount),
+		interval: intervalMs,
+		windowMs: intervalMs * int64(bucketCount),
+	}
+}
+
+func (w *bucketWindow) updateMaxRate(bytes int64) int64 {
+	if bytes <= 0 {
+		return w.cachedRate.Load()
+	}
+	nowMs := time.Now().UnixNano() / 1e6
+	slot := nowMs / w.interval
+	idx := int(slot % int64(len(w.buckets)))
+	bucketStart := slot * w.interval
+
+	w.mu.Lock()
+	if w.buckets[idx].startMs != bucketStart {
+		w.buckets[idx].startMs = bucketStart
+		w.buckets[idx].bytes = 0
+	}
+	w.buckets[idx].bytes += bytes
+
+	if slot != w.lastSlot {
+		w.lastSlot = slot
+		windowStart := nowMs - w.windowMs
+		maxRate := int64(0)
+		for _, b := range w.buckets {
+			if b.startMs >= windowStart && b.bytes > 0 {
+				rate := b.bytes * 1000 / w.interval
+				if rate > maxRate {
+					maxRate = rate
+				}
+			}
+		}
+		w.cachedRate.Store(maxRate)
+	} else {
+		if r := w.buckets[idx].bytes * 1000 / w.interval; r > w.cachedRate.Load() {
+			w.cachedRate.Store(r)
+		}
+	}
+	result := w.cachedRate.Load()
+	w.mu.Unlock()
+	return result
 }

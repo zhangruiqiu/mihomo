@@ -3,15 +3,33 @@ package updater
 import (
 	"context"
 	"io"
+	"math/rand/v2"
 	"os"
 	"time"
 
 	mihomoHttp "github.com/metacubex/mihomo/component/http"
+	"github.com/metacubex/mihomo/component/power"
 
 	"github.com/metacubex/http"
 )
 
 const defaultHttpTimeout = time.Second * 90
+
+func runPeriodicUpdates(ctx context.Context, interval time.Duration, overdue bool, update func()) {
+	next := time.Now().Add(interval)
+	if overdue {
+		next = time.Now()
+	}
+	for {
+		settle := min(interval, 30*time.Second)
+		settle = settle/2 + time.Duration(rand.Int64N(int64(settle-settle/2)+1))
+		if !power.WaitUntil(ctx, next, settle) {
+			return
+		}
+		update()
+		next = time.Now().Add(interval)
+	}
+}
 
 func downloadForBytes(url string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultHttpTimeout)

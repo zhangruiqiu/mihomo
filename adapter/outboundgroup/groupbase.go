@@ -34,25 +34,32 @@ type GroupBase struct {
 	testTimeout       int
 	maxFailedTimes    int
 	emptyFallback     C.Proxy
+	preferUDP         bool
+	preferIPv6        bool
+	penalizeUnstable  bool
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex
 	providerVersions []uint32
 	providerProxies  []C.Proxy
+	proxiesByName    map[string]C.Proxy
 }
 
 type GroupBaseOption struct {
-	Name           string
-	Type           C.AdapterType
-	Hidden         bool
-	Icon           string
-	Filter         string
-	ExcludeFilter  string
-	ExcludeType    string
-	TestTimeout    int
-	MaxFailedTimes int
-	EmptyFallback  C.Proxy
-	Providers      []P.ProxyProvider
+	Name             string
+	Type             C.AdapterType
+	Hidden           bool
+	Icon             string
+	Filter           string
+	ExcludeFilter    string
+	ExcludeType      string
+	TestTimeout      int
+	MaxFailedTimes   int
+	EmptyFallback    C.Proxy
+	PreferUDP        bool
+	PreferIPv6       bool
+	PenalizeUnstable bool
+	Providers        []P.ProxyProvider
 }
 
 func NewGroupBase(opt GroupBaseOption) *GroupBase {
@@ -89,6 +96,9 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
 		testTimeout:       opt.TestTimeout,
 		maxFailedTimes:    opt.MaxFailedTimes,
 		emptyFallback:     opt.EmptyFallback,
+		preferUDP:         opt.PreferUDP,
+		preferIPv6:        opt.PreferIPv6,
+		penalizeUnstable:  opt.PenalizeUnstable,
 	}
 
 	if gb.testTimeout == 0 {
@@ -230,6 +240,7 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	// only cache when proxies not empty
 	gb.providerVersions = providerVersions
 	gb.providerProxies = proxies
+	gb.proxiesByName = nil
 
 	return proxies
 }
@@ -324,4 +335,20 @@ func (gb *GroupBase) onDialSuccess() {
 	if !gb.failedTesting.Load() {
 		gb.failedTimes = 0
 	}
+}
+
+func (gb *GroupBase) GetProxiesByName(touch bool) ([]C.Proxy, map[string]C.Proxy) {
+	proxies := gb.GetProxies(touch)
+
+	gb.getProxiesMutex.Lock()
+	defer gb.getProxiesMutex.Unlock()
+	cached := len(proxies) == len(gb.providerProxies) &&
+		(len(proxies) == 0 || &proxies[0] == &gb.providerProxies[0])
+	if !cached {
+		return proxies, uniqueProxiesByName(proxies)
+	}
+	if gb.proxiesByName == nil {
+		gb.proxiesByName = uniqueProxiesByName(proxies)
+	}
+	return proxies, gb.proxiesByName
 }

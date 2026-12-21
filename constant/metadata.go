@@ -230,8 +230,14 @@ type Metadata struct {
 	ProcessPath  string     `json:"processPath"`
 	SpecialProxy string     `json:"specialProxy"`
 	SpecialRules string     `json:"specialRules"`
-	RemoteDst    string     `json:"remoteDestination"`
-	DSCP         uint8      `json:"dscp"`
+	RemoteDst      string     `json:"remoteDestination"`
+	DSCP           uint8      `json:"dscp"`
+	UUID           string     `json:"id,omitempty"`   // ID is used to identify the connection for smart
+	SmartBlock     string     `json:"smartBlock"`     // SmartBlock indicates if the node selected by smart group should be blocked for this connection
+	SmartTarget    string     `json:"smartTarget"`    // SmartTarget indicates the target domain/ip for smart group node selection
+	WildcardTarget string     `json:"wildcardTarget"` // WildcardTarget caches GetEffectiveTarget result
+	ExitGeoIP      string     `json:"exitGeoIP"`      // ExitGeoIP is the region the node chosen by the smart group really lands in
+	ExitIPASN      string     `json:"exitIPASN"`      // ExitIPASN is the network the node chosen by the smart group runs on
 
 	RawSrcAddr net.Addr `json:"-"`
 	RawDstAddr net.Addr `json:"-"`

@@ -79,6 +79,10 @@ func SetLevel(newLevel LogLevel) {
 	level = newLevel
 }
 
+func DebugEnabled() bool {
+	return Level() <= DEBUG
+}
+
 func print(data Event) {
 	if data.LogLevel < level {
 		return

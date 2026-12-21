@@ -3,6 +3,8 @@ package statistic
 import (
 	"os"
 	"runtime/metrics"
+	"sync"
+	stdatomic "sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -35,6 +37,7 @@ func init() {
 
 type Manager struct {
 	connections        xsync.Map[string, Tracker]
+	smartTarget        xsync.Map[string, *xsync.Map[string, bool]]
 	uploadTemp         atomic.Int64
 	downloadTemp       atomic.Int64
 	uploadBlip         atomic.Int64
@@ -49,14 +52,62 @@ type Manager struct {
 	proxyDownloadTotal atomic.Int64
 	pid                int32
 	memory             uint64
+
+	uploadArmed  atomic.Bool
+	uploadWaitMu sync.Mutex
+	uploadWait   chan struct{}
+
+	megabyteHook stdatomic.Pointer[func(Tracker, time.Duration)]
 }
 
 func (m *Manager) Join(c Tracker) {
 	m.connections.Store(c.ID(), c)
+	m.joinSmartTarget(c)
+	if c.Info().LastUpload.Load() != 0 {
+		m.signalUpload()
+	}
+}
+
+func (m *Manager) UploadSignal() <-chan struct{} {
+	m.uploadWaitMu.Lock()
+	defer m.uploadWaitMu.Unlock()
+	if m.uploadWait == nil {
+		m.uploadWait = make(chan struct{})
+		m.uploadArmed.Store(true)
+	}
+	return m.uploadWait
+}
+
+func (m *Manager) SetFirstMegabyteHook(hook func(Tracker, time.Duration)) {
+	if hook == nil {
+		m.megabyteHook.Store(nil)
+		return
+	}
+	m.megabyteHook.Store(&hook)
+}
+
+func (m *Manager) noteUpload(stamp *atomic.Int64, n int64) {
+	noteTraffic(stamp, n)
+	if n > 0 {
+		m.signalUpload()
+	}
+}
+
+func (m *Manager) signalUpload() {
+	if !m.uploadArmed.Load() {
+		return
+	}
+	m.uploadWaitMu.Lock()
+	if m.uploadArmed.CompareAndSwap(true, false) {
+		close(m.uploadWait)
+		m.uploadWait = nil
+	}
+	m.uploadWaitMu.Unlock()
 }
 
 func (m *Manager) Leave(c Tracker) {
 	m.connections.Delete(c.ID())
+	m.leaveSmartTarget(c)
 	if DefaultRequestNotify != nil {
 		DefaultRequestNotify(c)
 	}
@@ -169,4 +220,50 @@ type Snapshot struct {
 	UploadTotal   int64          `json:"uploadTotal"`
 	Connections   []*TrackerInfo `json:"connections"`
 	Memory        uint64         `json:"memory"`
+}
+
+func (m *Manager) joinSmartTarget(c Tracker) {
+	info := c.Info()
+	target := info.Metadata.SmartTarget
+
+	if target == "" {
+		return
+	}
+
+	id := c.ID()
+
+	result, _ := m.smartTarget.LoadOrStoreFn(target, func() *xsync.Map[string, bool] {
+		return xsync.NewMap[string, bool]()
+	})
+	result.Store(id, true)
+}
+
+func (m *Manager) leaveSmartTarget(c Tracker) {
+	info := c.Info()
+	target := info.Metadata.SmartTarget
+
+	if target == "" {
+		return
+	}
+
+	id := c.ID()
+
+	m.smartTarget.Compute(target, func(result *xsync.Map[string, bool], loaded bool) (*xsync.Map[string, bool], xsync.ComputeOp) {
+		if loaded {
+			result.Delete(id)
+			if result.IsEmpty() {
+				return result, xsync.DeleteOp
+			}
+			return result, xsync.UpdateOp
+		}
+		return result, xsync.CancelOp
+	})
+}
+
+func (m *Manager) RangeSmartTarget(target string, fn func(id string) bool) {
+	if result, ok := m.smartTarget.Load(target); ok {
+		result.Range(func(id string, _ bool) bool {
+			return fn(id)
+		})
+	}
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/process"
 	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/component/smart/lightgbm"
 	"github.com/metacubex/mihomo/component/sniffer"
 	"github.com/metacubex/mihomo/component/trie"
 	C "github.com/metacubex/mihomo/constant"
@@ -64,9 +65,13 @@ type General struct {
 	Sniffing          bool                    `json:"sniffing"`
 	GlobalUA          string                  `json:"global-ua"`
 	ETagSupport       bool                    `json:"etag-support"`
-	KeepAliveIdle     int                     `json:"keep-alive-idle"`
-	KeepAliveInterval int                     `json:"keep-alive-interval"`
-	DisableKeepAlive  bool                    `json:"disable-keep-alive"`
+	KeepAliveIdle      int                     `json:"keep-alive-idle"`
+	KeepAliveInterval  int                     `json:"keep-alive-interval"`
+	DisableKeepAlive   bool                    `json:"disable-keep-alive"`
+	LgbmAutoUpdate     bool                    `json:"lgbm-auto-update"`
+	LgbmUpdateInterval int                     `json:"lgbm-update-interval"`
+	LgbmUrl            string                  `json:"lgbm-url"`
+	SmartCollectorSize float64                 `json:"smart-collector-size"`
 }
 
 // Inbound config
@@ -178,8 +183,9 @@ type DNS struct {
 
 // Profile config
 type Profile struct {
-	StoreSelected bool
-	StoreFakeIP   bool
+	StoreSelected      bool
+	StoreFakeIP        bool
+	SmartCollectorSize float64
 }
 
 // TLS config
@@ -370,8 +376,9 @@ type RawExperimental struct {
 }
 
 type RawProfile struct {
-	StoreSelected bool `yaml:"store-selected" json:"store-selected"`
-	StoreFakeIP   bool `yaml:"store-fake-ip" json:"store-fake-ip"`
+	StoreSelected      bool    `yaml:"store-selected" json:"store-selected"`
+	StoreFakeIP        bool    `yaml:"store-fake-ip" json:"store-fake-ip"`
+	SmartCollectorSize float64 `yaml:"smart-collector-size" json:"smart-collector-size"`
 }
 
 type RawGeoXUrl struct {
@@ -457,6 +464,9 @@ type RawConfig struct {
 	KeepAliveIdle                 int                     `yaml:"keep-alive-idle" json:"keep-alive-idle"`
 	KeepAliveInterval             int                     `yaml:"keep-alive-interval" json:"keep-alive-interval"`
 	DisableKeepAlive              bool                    `yaml:"disable-keep-alive" json:"disable-keep-alive"`
+	LgbmAutoUpdate                bool                    `yaml:"lgbm-auto-update" json:"lgbm-auto-update"`
+	LgbmUpdateInterval            int                     `yaml:"lgbm-update-interval" json:"lgbm-update-interval"`
+	LgbmUrl                       string                  `yaml:"lgbm-url" json:"lgbm-url"`
 
 	ProxyProvider map[string]map[string]any `yaml:"proxy-providers" json:"proxy-providers"`
 	RuleProvider  map[string]map[string]any `yaml:"rule-providers" json:"rule-providers"`
@@ -499,9 +509,12 @@ func DefaultRawConfig() *RawConfig {
 		Mode:              T.Rule,
 		GeoAutoUpdate:     false,
 		GeoUpdateInterval: 24,
-		GeodataMode:       geodata.GeodataMode(),
-		GeodataLoader:     "memconservative",
-		UnifiedDelay:      false,
+		GeodataMode:        geodata.GeodataMode(),
+		GeodataLoader:      "memconservative",
+		LgbmAutoUpdate:     false,
+		LgbmUpdateInterval: 72,
+		LgbmUrl:            lightgbm.GetModelDownloadURL(),
+		UnifiedDelay:       false,
 		Authentication:    []string{},
 		LogLevel:          log.INFO,
 		Hosts:             map[string]any{},
@@ -588,7 +601,8 @@ func DefaultRawConfig() *RawConfig {
 			QUICGoDisableECN: true,
 		},
 		Profile: RawProfile{
-			StoreSelected: true,
+			StoreSelected:      true,
+			SmartCollectorSize: 100,
 		},
 		GeoXUrl: RawGeoXUrl{
 			Mmdb:    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
@@ -816,9 +830,13 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 		FindProcessMode:   cfg.FindProcessMode,
 		GlobalUA:          cfg.GlobalUA,
 		ETagSupport:       cfg.ETagSupport,
-		KeepAliveIdle:     cfg.KeepAliveIdle,
-		KeepAliveInterval: cfg.KeepAliveInterval,
-		DisableKeepAlive:  cfg.DisableKeepAlive,
+		KeepAliveIdle:      cfg.KeepAliveIdle,
+		KeepAliveInterval:  cfg.KeepAliveInterval,
+		DisableKeepAlive:   cfg.DisableKeepAlive,
+		LgbmAutoUpdate:     cfg.LgbmAutoUpdate,
+		LgbmUpdateInterval: cfg.LgbmUpdateInterval,
+		LgbmUrl:            cfg.LgbmUrl,
+		SmartCollectorSize: cfg.Profile.SmartCollectorSize,
 	}, nil
 }
 
@@ -877,8 +895,9 @@ func parseNTP(cfg *RawConfig) (*NTP, error) {
 
 func parseProfile(cfg *RawConfig) (*Profile, error) {
 	return &Profile{
-		StoreSelected: cfg.Profile.StoreSelected,
-		StoreFakeIP:   cfg.Profile.StoreFakeIP,
+		StoreSelected:      cfg.Profile.StoreSelected,
+		StoreFakeIP:        cfg.Profile.StoreFakeIP,
+		SmartCollectorSize: cfg.Profile.SmartCollectorSize,
 	}, nil
 }
 
