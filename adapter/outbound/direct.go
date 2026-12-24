@@ -3,6 +3,7 @@ package outbound
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"runtime"
 
@@ -63,7 +64,13 @@ func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata) 
 			}
 		}
 	}
-	return d.loopBack.NewPacketConn(NewPacketConn(pc, d)), nil
+	pc, err = avoidActiveDirectSrcPort(pc, func() (net.PacketConn, error) {
+		return packetDialer.ListenPacket(ctx, "udp", "", metadata.AddrPort())
+	}, metadata.SrcPort)
+	if err != nil {
+		return nil, err
+	}
+	return d.loopBack.NewPacketConn(wrapDirectSrcPort(NewPacketConn(pc, d), metadata.SrcPort)), nil
 }
 
 func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
