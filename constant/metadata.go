@@ -45,6 +45,7 @@ const (
 	NAIVE
 	SHADOWQUIC
 	MIU
+	TSUBASA
 	INNER
 	EBPF
 	TAILSCALE
@@ -132,6 +133,8 @@ func (t Type) String() string {
 		return "ShadowQuic"
 	case MIU:
 		return "Miu"
+	case TSUBASA:
+		return "Tsubasa"
 	case INNER:
 		return "Inner"
 	case EBPF:
@@ -190,6 +193,8 @@ func ParseType(t string) (*Type, error) {
 		res = SHADOWQUIC
 	case "MIU":
 		res = MIU
+	case "TSUBASA":
+		res = TSUBASA
 	case "INNER":
 		res = INNER
 	case "EBPF":

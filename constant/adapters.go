@@ -52,6 +52,7 @@ const (
 	TrustTunnel
 	Naive
 	ShadowQuic
+	Tsubasa
 	OpenVPN
 	Tailscale
 	ZeroTier
@@ -242,6 +243,8 @@ func (at AdapterType) String() string {
 		return "Naive"
 	case ShadowQuic:
 		return "ShadowQuic"
+	case Tsubasa:
+		return "Tsubasa"
 	case OpenVPN:
 		return "OpenVPN"
 	case Tailscale:
